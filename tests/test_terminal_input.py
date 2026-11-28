@@ -1,6 +1,7 @@
 """Exercise raw terminal bytes rather than only Textual's headless key events."""
 from _stage_support import ROOT
 from contextlib import contextmanager
+import errno
 import os
 import fcntl
 import json
@@ -231,6 +232,28 @@ assert FixtureApp().run() is True
             self.assertTrue(drain_until(lambda: process.poll() is not None, 10), 'Ctrl+Q did not exit')
             self.assertEqual(process.returncode, 0)
 
+    def test_pty_disconnect_before_child_exit_does_not_fail_wait(self):
+        # A closed slave can become readable with EOF/EIO before waitpid
+        # reports the child as exited, especially on Linux CI runners.
+        child = r"""
+import os, sys, time
+from pathlib import Path
+folder = Path(sys.argv[1])
+sys.stdout.write('\x1b[?2004h'); sys.stdout.flush()
+(folder / 'ready').touch()
+sys.stdin.readline()
+for fd in (0, 1, 2): os.close(fd)
+time.sleep(0.3)
+(folder / 'finished').touch()
+os._exit(0)
+"""
+        with self.pty_app(child) as (directory, process, send, drain_until):
+            send(b'finish\n')
+            self.assertTrue(drain_until(lambda: process.poll() is not None, 10),
+                            'PTY disconnect was mistaken for a failed child exit')
+            self.assertEqual(process.returncode, 0)
+            self.assertTrue((directory / 'finished').exists())
+
     @contextmanager
     def pty_app(self, child):
         with tempfile.TemporaryDirectory() as directory:
@@ -242,21 +265,41 @@ assert FixtureApp().run() is True
             os.close(slave)
             os.set_blocking(master, False)
             output = bytearray()
+            output_closed = False
+
+            def read_output():
+                nonlocal output_closed
+                try: chunk = os.read(master, 16384)
+                except BlockingIOError: return
+                except OSError as exc:
+                    # Linux reports EIO when the slave disconnects; other
+                    # platforms return EOF. Neither proves the child exited.
+                    if exc.errno != errno.EIO: raise
+                    chunk = b''
+                if chunk: output.extend(chunk)
+                else: output_closed = True
 
             def drain_until(condition, timeout):
                 deadline = time.monotonic() + timeout
                 while time.monotonic() < deadline and not condition():
-                    if select.select([master], [], [], 0.05)[0]:
-                        try: output.extend(os.read(master, 16384))
-                        except OSError: break
+                    if output_closed:
+                        # The interpreter may still be finishing after its
+                        # last PTY descriptor closes. Keep polling the actual
+                        # condition instead of reporting a premature timeout.
+                        if process.poll() is not None: break
+                        time.sleep(0.01)
+                    elif select.select([master], [], [], 0.05)[0]:
+                        read_output()
                 return condition()
 
             def send(data):
                 deadline = time.monotonic() + 10
-                while data and time.monotonic() < deadline:
+                while data and not output_closed and time.monotonic() < deadline:
                     readable, writable, _ = select.select([master], [master], [], 0.05)
-                    if readable: output.extend(os.read(master, 16384))
-                    if writable: data = data[os.write(master, data[:1024]):]
+                    if readable: read_output()
+                    if writable and not output_closed:
+                        try: data = data[os.write(master, data[:1024]):]
+                        except BlockingIOError: continue
                 self.assertFalse(data, 'PTY stopped accepting input')
 
             try:
